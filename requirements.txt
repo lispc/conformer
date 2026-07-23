@@ -1,0 +1,9 @@
+torch
+torchaudio
+soundfile          # audio backend for reading LibriSpeech flac via torchaudio
+sentencepiece
+tensorboard
+jiwer
+pyyaml
+numpy
+pytest

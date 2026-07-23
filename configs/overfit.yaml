@@ -1,0 +1,56 @@
+# Conformer-S Transducer on LibriSpeech train-clean-100
+
+data:
+  train_manifest: manifests/overfit50.jsonl
+  dev_manifest: manifests/overfit50.jsonl
+  tokenizer: data/tokenizer/tokenizer.model
+  sample_rate: 16000
+
+features:
+  num_mel_bins: 80
+  frame_length_ms: 25.0
+  frame_shift_ms: 10.0
+  normalize: true            # per-utterance mean-variance normalization
+
+specaug:
+  enabled: false
+  num_freq_masks: 2
+  freq_mask_width: 27
+  num_time_masks: 10
+  time_mask_ratio: 0.05
+
+model:
+  input_dim: 80
+  d_model: 144
+  num_heads: 4
+  num_layers: 16
+  conv_kernel_size: 32
+  ffn_expansion: 4
+  decoder_dim: 320
+  joint_dim: 320
+  vocab_size: 1000           # must match the sentencepiece vocab
+  dropout: 0.1
+
+training:
+  epochs: 150
+  max_frames_per_batch: 30000
+  num_workers: 2
+  warmup_steps: 100
+  peak_lr: 5.0e-4              # null -> 0.05 / sqrt(d_model)
+  betas: [0.9, 0.98]
+  eps: 1.0e-9
+  weight_decay: 1.0e-6
+  grad_clip: 5.0
+  bf16: true
+  use_builtin_loss: true     # false -> pure-PyTorch RNN-T loss
+  seed: 42
+  log_every: 10
+  save_every: 100000           # steps between intermediate checkpoints
+  keep_checkpoints: 5
+  eval_every: 10              # epochs between dev WER evals
+  eval_max_utterances: 500
+  checkpoint_dir: checkpoints/overfit
+  log_dir: runs/overfit
+
+decoding:
+  max_symbols_per_step: 10

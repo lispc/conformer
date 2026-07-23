@@ -1,0 +1,12 @@
+# data & artifacts
+data/
+manifests/
+checkpoints/
+runs/
+hypotheses/
+*.tar.gz
+
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
