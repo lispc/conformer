@@ -115,7 +115,8 @@ python -m pytest tests/ -q
 | Conformer-S（beam=4） | train-clean-100 | 11.11% | 26.50% |
 | Conformer-S（greedy） | 960h | 5.27% | 12.55% |
 | Conformer-S（beam=4） | 960h | 4.97% | 11.83% |
-| Conformer-S（beam=4 + LM v1，λ=0.2） | 960h | **4.85%** | **11.78%** |
+| Conformer-S（beam=4 + LM v1，λ=0.2） | 960h | 4.85% | 11.78% |
+| Conformer-S（beam=4 + LM 全量 ep1，λ=0.1） | 960h | 4.87% | **11.74%** |
 | Conformer-S（论文，beam + LM） | 960h | 2.7% | 6.3% |
 
 - 声学模型：`checkpoints/conformer_s_960h/ckpt_step350000.pt`（60 epoch，4×RTX 3090，约 24h）
