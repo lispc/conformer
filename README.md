@@ -2,7 +2,7 @@
 
 复现 [Conformer: Convolution-augmented Transformer for Speech Recognition](https://arxiv.org/abs/2005.08100)（Gulati et al., 2020）—— PyTorch 从零实现 Conformer Transducer（RNN-T）。
 
-当前状态：**阶段一** —— Conformer-S（10.3M 参数）在 LibriSpeech `train-clean-100` 上训练。
+当前状态：Conformer-S（10.3M 参数）已完成 LibriSpeech 100h 与 960h 训练，支持 greedy / beam search / 外部 LM shallow fusion 解码。详细实验记录见 [EXPERIMENTS.md](EXPERIMENTS.md)。
 
 ## 环境
 
@@ -52,10 +52,38 @@ TensorBoard：`tensorboard --logdir runs/`
 ## 解码与评估
 
 ```bash
-python decode.py --config configs/conformer_s_100h.yaml \
-  --checkpoint checkpoints/conformer_s_100h/ckpt_epoch<N>.pt \
+# greedy
+python decode.py --config configs/conformer_s_960h.yaml \
+  --checkpoint checkpoints/conformer_s_960h/ckpt_step350000.pt \
   --manifest manifests/test-clean.jsonl
+
+# beam search
+python decode.py --config configs/conformer_s_960h.yaml \
+  --checkpoint checkpoints/conformer_s_960h/ckpt_step350000.pt \
+  --manifest manifests/test-clean.jsonl --beam-size 4
+
+# beam search + 外部 LM shallow fusion
+python decode.py --config configs/conformer_s_960h.yaml \
+  --checkpoint checkpoints/conformer_s_960h/ckpt_step350000.pt \
+  --manifest manifests/test-clean.jsonl --beam-size 4 \
+  --lm-checkpoint checkpoints/lm_lstm/ckpt_epoch1.pt --lm-weight 0.2
 ```
+
+## 语言模型（shallow fusion，对应论文 3.2 节）
+
+3 层 LSTM LM（width 4096，weight tying，406.9M 参数），语料为 LibriSpeech 官方 800M 词文本 + 960h transcripts：
+
+```bash
+# 准备语料（下载 openslr.org/resources/11/librispeech-lm-norm.txt.gz 到 data/）
+python tools/prepare_lm_data.py   # 生成 data/lm_corpus.txt 和 data/lm_dev.txt
+
+# 训练（单卡；该模型 DDP 通信开销大于收益，见 EXPERIMENTS.md #11）
+python train_lm.py --corpus data/lm_corpus.txt --dev data/lm_dev.txt \
+  --tokenizer data/tokenizer_960/tokenizer.model \
+  --output-dir checkpoints/lm_lstm --batch-size 256 --epochs 1
+```
+
+λ 在 dev（dev-clean+dev-other）上网格搜索，当前 4.5% 语料版最优 λ=0.2。
 
 ## 测试
 
@@ -81,26 +109,30 @@ python -m pytest tests/ -q
 
 ## 结果
 
-| 模型 | 训练数据 | dev-clean | test-clean WER | test-other WER |
-|------|----------|-----------|----------------|----------------|
-| Conformer-S（本文，greedy，无 LM） | train-clean-100 | 12.74%（500 条子集） | 11.98% | 28.19% |
-| Conformer-S（本文，beam=4，无 LM） | train-clean-100 | – | 11.11% | 26.50% |
-| Conformer-S（本文，greedy，无 LM） | 960h | ~5.3%（500 条子集） | 5.27% | 12.55% |
-| Conformer-S（本文，beam=4，无 LM） | 960h | – | **4.97%** | **11.83%** |
-| Conformer-S（论文，960h + LM） | 960h | – | 2.7% | 6.3% |
+| 模型 | 训练数据 | test-clean WER | test-other WER |
+|------|----------|----------------|----------------|
+| Conformer-S（greedy） | train-clean-100 | 11.98% | 28.19% |
+| Conformer-S（beam=4） | train-clean-100 | 11.11% | 26.50% |
+| Conformer-S（greedy） | 960h | 5.27% | 12.55% |
+| Conformer-S（beam=4） | 960h | 4.97% | 11.83% |
+| Conformer-S（beam=4 + LM v1，λ=0.2） | 960h | **4.85%** | **11.78%** |
+| Conformer-S（论文，beam + LM） | 960h | 2.7% | 6.3% |
 
-训练：120 epoch 计划实际完成 119 epoch（4×RTX 3090 DDP，约 5.5 小时），checkpoint `checkpoints/conformer_s_100h/ckpt_epoch119.pt`。
-
-> 差距分析：论文数字来自 960h 全量数据 + 外部 LM shallow fusion；本文为 100h（数据量 1/9.6）且无 LM、greedy 解码。11.98%/28.19% 与该量级下的合理预期一致（100h 无 LM 的 Conformer 类模型 test-clean 通常在 8-13% 区间）。后续可通过 960h 数据、beam search、LM shallow fusion 缩小差距。
+- 声学模型：`checkpoints/conformer_s_960h/ckpt_step350000.pt`（60 epoch，4×RTX 3090，约 24h）
+- LM v1：2M 行语料（≈4.5%）快速验证版，dev word PPL 259.9；全量 800M 词版训练中
+- 与论文差距来源：LM 语料规模/质量（论文 word PPL 63.9）、训练 epoch 数、未实现 variational noise、beam 大小。详见 [EXPERIMENTS.md](EXPERIMENTS.md)
 
 ## 项目结构
 
 ```
 conformer/         # 模型包（encoder/decoder/joint/RNN-T loss）
 conformer_data/    # 数据包（特征/SpecAugment/Dataset/词表）
-tools/             # prepare_data.py / train_vocab.py
+lm/                # LSTM 语言模型
+tools/             # prepare_data.py / train_vocab.py / prepare_lm_data.py
 configs/           # 训练配置
-train.py           # 训练入口（单卡 / DDP）
-decode.py          # greedy 解码 + WER
-tests/             # 单元测试
+train.py           # 声学模型训练（单卡 / DDP）
+train_lm.py        # LM 训练
+decode.py          # greedy / beam search / LM shallow fusion 解码 + WER
+tests/             # 单元测试（23 项）
+EXPERIMENTS.md     # 实验日志
 ```

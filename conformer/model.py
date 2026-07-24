@@ -117,6 +117,8 @@ class ConformerTransducer(nn.Module):
         features: Tensor,
         lengths: Tensor,
         beam_size: int = 4,
+        lm=None,
+        lm_weight: float = 0.0,
     ) -> list[list[int]]:
         """Prefix beam search decoding, one utterance at a time.
 
@@ -128,23 +130,47 @@ class ConformerTransducer(nn.Module):
         normalization — RNN-T blank scores already penalize over-long
         alignments, and raw logprob is the standard choice).
 
+        Shallow fusion: with ``lm`` and ``lm_weight > 0``, non-blank
+        extensions additionally score ``lm_weight * log p_lm(next_token |
+        prefix)``. Each hypothesis carries its own LM state; blank
+        transitions do not advance the LM. With lm_weight == 0 the LM is
+        never called and results are identical to plain beam search.
+
         Returns a list of token-id lists (without blank/SOS).
         """
         self.eval()
         enc, out_lengths = self.encoder(features, lengths)
         results: list[list[int]] = []
         for b in range(enc.size(0)):
-            results.append(self._beam_search_single(enc[b], int(out_lengths[b]), beam_size))
+            results.append(
+                self._beam_search_single(
+                    enc[b], int(out_lengths[b]), beam_size, lm, lm_weight
+                )
+            )
         return results
 
     def _beam_search_single(
-        self, enc_b: Tensor, t_max: int, beam_size: int
+        self,
+        enc_b: Tensor,
+        t_max: int,
+        beam_size: int,
+        lm=None,
+        lm_weight: float = 0.0,
     ) -> list[int]:
         """Beam search over one utterance's encoder outputs [T', d_model]."""
         device = enc_b.device
-        # hypothesis: (token tuple, last token id, decoder state, score)
-        Hyps = list[tuple[tuple[int, ...], int, tuple[Tensor, Tensor] | None, float]]
-        hyps: Hyps = [((), self.decoder.sos_id, None, 0.0)]
+        use_lm = lm is not None and lm_weight > 0.0
+        # hypothesis: (token tuple, last token id, decoder state, score, lm state)
+        Hyps = list[
+            tuple[
+                tuple[int, ...],
+                int,
+                tuple[Tensor, Tensor] | None,
+                float,
+                tuple[Tensor, Tensor] | None,
+            ]
+        ]
+        hyps: Hyps = [((), self.decoder.sos_id, None, 0.0, None)]
         for t in range(t_max):
             enc_t = enc_b[t].unsqueeze(0)  # [1, d_model]
             # batch the decoder step over all hypotheses in the beam
@@ -169,23 +195,59 @@ class ConformerTransducer(nn.Module):
                 self.joint.step(enc_t, dec_out).float(), dim=-1
             )  # [N, V+1]
 
-            cand: dict[tuple[int, ...], tuple[int, tuple[Tensor, Tensor] | None, float]] = {}
-            for i, (seq, last_tok, st, score) in enumerate(hyps):
+            if use_lm:
+                # one batched LM step per frame: advance each hypothesis by
+                # its last emitted token (BOS for empty prefixes)
+                lm_in = torch.tensor(
+                    [h[0][-1] if h[0] else lm.bos_id for h in hyps],
+                    dtype=torch.long, device=device,
+                )
+                if all(h[4] is None for h in hyps):
+                    lm_state = None
+                else:
+                    lm_zero = (
+                        torch.zeros(lm.num_layers, 1, lm.hidden, device=device),
+                        torch.zeros(lm.num_layers, 1, lm.hidden, device=device),
+                    )
+                    lm_state = (
+                        torch.cat(
+                            [h[4][0] if h[4] is not None else lm_zero[0] for h in hyps],
+                            dim=1,
+                        ),
+                        torch.cat(
+                            [h[4][1] if h[4] is not None else lm_zero[1] for h in hyps],
+                            dim=1,
+                        ),
+                    )
+                lm_logp, new_lm_state = lm.step(lm_in, lm_state)  # [N, V]
+
+            cand: dict[
+                tuple[int, ...],
+                tuple[int, tuple[Tensor, Tensor] | None, float, tuple[Tensor, Tensor] | None],
+            ] = {}
+            for i, (seq, last_tok, st, score, lm_st) in enumerate(hyps):
                 lp = logp[i]
-                # blank: prefix, last token and decoder state unchanged
+                # blank: prefix, last token and decoder/LM states unchanged
                 s_blank = score + float(lp[self.blank_id])
                 if seq not in cand or cand[seq][2] < s_blank:
-                    cand[seq] = (last_tok, st, s_blank)
-                # top non-blank emissions: extend prefix, advance decoder state
+                    cand[seq] = (last_tok, st, s_blank, lm_st)
+                # top non-blank emissions: extend prefix, advance states
                 topv, topi = lp[: self.blank_id].topk(beam_size)
                 for v, k in zip(topv.tolist(), topi.tolist()):
                     key = seq + (k,)
                     s = score + v
+                    lm_st_i = None
+                    if use_lm:
+                        s += lm_weight * float(lm_logp[i, k])
+                        lm_st_i = (
+                            new_lm_state[0][:, i : i + 1],
+                            new_lm_state[1][:, i : i + 1],
+                        )
                     if key not in cand or cand[key][2] < s:
                         st_i = (new_state[0][:, i : i + 1], new_state[1][:, i : i + 1])
-                        cand[key] = (k, st_i, s)
+                        cand[key] = (k, st_i, s, lm_st_i)
             best = sorted(cand.items(), key=lambda kv: kv[1][2], reverse=True)[:beam_size]
-            hyps = [(seq, v[0], v[1], v[2]) for seq, v in best]
+            hyps = [(seq, v[0], v[1], v[2], v[3]) for seq, v in best]
         return list(hyps[0][0])
 
     def count_parameters(self) -> int:

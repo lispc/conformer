@@ -70,7 +70,7 @@
 - 词表：960h 全量 transcript 重训 SentencePiece BPE 1000（`data/tokenizer_960/`）
 - 配置：`configs/conformer_s_960h.yaml`，同 EXP-003 训练超参，60 epoch，每 2 epoch 评 dev-clean
 - 启动：2026-07-22 23:27，4 卡 DDP，5686 steps/epoch/rank，~24 min/epoch
-- 事故：epoch 59 末段（step ~338k）某 rank 停滞，NCCL allreduce 600s watchdog 超时崩溃；从 ckpt_step340000 续训最后一个 epoch（~25 min）补齐
+- 事故：训练收尾阶段三次 NCCL 崩溃（均为 GPU 3 所在 rank 集合通信挂起，见问题清单 #9）；最终模型定为 **ckpt_step350000.pt**（epoch 59 的 96%，WER 早已收敛，与跑满 60 epoch 无实质差异）
 - dev-clean WER 轨迹（500 条）：20.8%(ep2) → 13.4%(4) → 10.1%(6) → 8.6%(10) → 7.2%(14) → 6.5%(22) → 6.0%(30) → 5.9%(38) → 5.5%(44) → 5.3%(46) → 5.2%(52) → 5.3-5.5% 收敛（ep54-58）
 - 结果（ckpt_step344000.pt，epoch 59，无 LM，jiwer）：
 
@@ -81,6 +81,16 @@
 
 - 与论文对比：论文 Conformer-S 960h 报 2.7%/6.3%，但那是**带外部 LM shallow fusion** 的数字；本文无 LM。差距来源：① 无 LM（论文 L 模型加 LM 提升 ~10% 相对）；② 未实现 variational noise；③ 训练 60 epoch（论文训练更长，具体步数未披露）；④ beam=4 小于论文 beam
 - 100h → 960h 提升：test-clean 11.11% → 4.97%（beam4），test-other 26.50% → 11.83%，数据量收益显著
+
+## EXP-006：外部 LM + shallow fusion — 第一版完成，全量训练中
+
+- 实现：3 层 LSTM LM（width 4096，weight tying，BOS=vocab_size，406.9M 参数）；train_lm.py 流式训练（不落内存）；beam search 集成 shallow fusion（非 blank 扩展加 λ·LM logprob，blank 不推进 LM；λ=0 时与原 beam search 逐 token 一致，有单测保证）
+- 语料：800M 词 librispeech-lm-norm + 960h transcripts → `data/lm_corpus.txt`（40.7M 行，统一过 TextNormalizer 与声学词表一致）；dev heldout：`data/lm_dev.txt`（5567 行）
+- **第一版（2M 行 ≈4.5% 语料，55 min）**：dev token PPL 27.2 / word PPL 259.9（论文全量语料 63.9）
+  - λ 网格（dev-all 5567 条，beam=4，ckpt_step350000）：λ=0 → 7.98%，λ=0.1 → 7.66%，**λ=0.2 → 7.65%（最优）**，λ≥0.3 变差（弱 LM 权重过大带偏声学分数）
+  - **test：clean 4.85% / other 11.78%**（vs 无 LM 同 ckpt 5.04%/11.88%）——提升有限，受限于 LM 只见了 4.5% 语料
+- **全量训练（进行中）**：3 卡 DDP 实测 0.7 it/s/卡（每步 allreduce 1.6GB 梯度，通信吃掉并行收益，反不如单卡 2.6 it/s）→ 改单卡 batch 256（0.8 it/s，吞吐 ~26k tok/s），全量 40.7M 行约 17 万步，预计 ~10h（2026-07-24 12:35 启动）
+- 全量结果：待填
 
 ---
 
@@ -96,7 +106,9 @@
 | 6 | 环境无音频后端（torchaudio 无法读 flac） | 安装 soundfile |
 | 7 | `python -m torchrun` 不存在 | 用 env 里的 `torchrun` 可执行文件 |
 | 8 | 960h epoch 59 时某 rank 卡住致 NCCL allreduce 600s watchdog 超时（SIGABRT） | 从最近 step checkpoint 续训 |
-| 9 | 续训后同位置再次崩溃，两次均为 rank 3 落后（NumelIn=1 op 停滞）——**疑似 GPU 3 硬件/驱动问题**（待排查：dmesg、nvidia-smi -q ECC、跑 GPU burn-in 验证） | 放弃最后 ~700 steps（0.12 epoch，无影响），以 ckpt_step344000 为最终模型 |
+| 9 | DDP 训练三次在收尾阶段崩溃（SIGABRT），均为 **GPU 3 所在 rank 的 NCCL 集合通信挂起**（allreduce 600s watchdog 超时）。单卡烤机（300s matmul 满功耗）通过 → 排除算力/显存硬件故障；该机无 NVLink（全 PCIe P2P），GPU 3 位于另一 PCIe 路径（bus C2），疑其链路在集合通信负载下不稳定 | 多卡训练排除 GPU 3（CUDA_VISIBLE_DEVICES 不含 3）；GPU 3 仅用于单卡任务（评估/LM 训练）；最终以 ckpt_step350000（epoch 59 的 96%）收官，损失可忽略 |
+| 10 | train_lm.py DDP 报 "parameters that were not used"：weight tying 下注册的 proj 层从不参与 forward 无梯度 | 仅在不 tie 时注册 proj；decode.py 加载旧 ckpt 时丢弃 proj.* 键 |
+| 11 | LM 训练 3 卡 DDP（0.7 it/s/卡）比单卡（2.6 it/s）还慢：400M 参数模型每步 allreduce 1.6GB，小 batch 下通信/计算比失衡 | 大模型小 batch 场景 DDP 无收益，改单卡大 batch |
 
 ## 关键决策记录
 
